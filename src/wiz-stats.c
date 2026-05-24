@@ -29,12 +29,14 @@
 #include "cmds.h"
 #include "effects.h"
 #include "game-world.h"
+#include "game-input.h"
 #include "generate.h"
 #include "init.h"
 #include "mon-make.h"
 #include "mon-predicate.h"
 #include "monster.h"
 #include "obj-pile.h"
+#include "obj-slays.h"
 #include "obj-tval.h"
 #include "obj-util.h"
 #include "object.h"
@@ -89,6 +91,9 @@ int iter;
 static double addval;
 /* flag for whether we are in clearing mode */
 bool clearing = false;
+
+/* remember which slay is slay evil */
+static int slay_evil_ind;
 
 /*** These are items to track for each iteration ***/
 /* total number of artifacts found */
@@ -485,6 +490,11 @@ static void get_obj_data(const struct object *obj, int y, int x, bool mon,
 	/* check for some stuff that we will use regardless of type */
 	/* originally this was armor, but I decided to generalize it */
 
+	/* wearable */
+	if (tval_is_wearable(obj)) {
+		add_stats(ST_EQUIPMENT, vault, mon, number);
+	}
+
 	/* has free action (hack: don't include Inertia)*/
 	if (of_has(obj->flags, OF_FREE_ACT) && 
 		!((obj->tval == TV_AMULET) &&
@@ -580,9 +590,9 @@ static void get_obj_data(const struct object *obj, int y, int x, bool mon,
 			/* check if bad, good, or average */
 			if (obj->to_a < 0)
 				add_stats(ST_BAD_ARMOR, vault, mon, number);
-			if (obj->to_h == 0)
+			if (obj->to_a == 0)
 				add_stats(ST_AVERAGE_ARMOR, vault, mon, number);
-			if (obj->to_h > 0)
+			if (obj->to_a > 0)
 				add_stats(ST_GOOD_ARMOR, vault, mon, number);
 
 			/* has str boost */
@@ -676,18 +686,21 @@ static void get_obj_data(const struct object *obj, int y, int x, bool mon,
 				add_stats(ST_TELEP_WEAPONS, vault, mon, number);
 
 			/* is a top of the line weapon */
-			if (((obj->tval == TV_HAFTED) &&
-				 (!strstr(obj->kind->name, "Disruption"))) ||
-				((obj->tval == TV_POLEARM) &&
-				 (!strstr(obj->kind->name, "Slicing"))) ||
-				((obj->tval == TV_SWORD) &&
-				 (!strstr(obj->kind->name, "Chaos")))) {
+			if ((obj->tval == TV_HAFTED
+					&& strstr(obj->kind->name, "Disruption"))
+					|| (obj->tval == TV_POLEARM
+					&& strstr(obj->kind->name, "Slicing"))
+					|| (obj->tval == TV_SWORD
+					&& strstr(obj->kind->name, "Chaos"))) {
 				add_stats(ST_HUGE_WEAPONS, vault, mon, number);
 
-				/* is uber need to fix ACB
-				if ((of_has(obj->flags, OF_SLAY_EVIL)) || (obj->modifiers[OBJ_MOD_BLOWS] > 0))
-				add_stats(ST_UBWE, vault, mon, number); */
-
+				if (obj->modifiers[OBJ_MOD_BLOWS] > 0
+						|| (obj->slays
+						&& slay_evil_ind > 0
+						&& obj->slays[slay_evil_ind])) {
+					add_stats(ST_ENDGAME_WEAPONS, vault,
+						mon, number);
+				}
 			}
 
 			break;
@@ -1494,22 +1507,33 @@ static void revive_uniques(void)
 static void diving_stats(void)
 {
 	int depth;
+	bool running;
 
 	/* Iterate through levels */
-	for (depth = 0; depth < MAX_LVL; depth += 5) {
-		player->depth = depth;
-		if (player->depth == 0) player->depth = 1;
+	event_signal(EVENT_MESSAGE_FLUSH);
+	running = !check_break(true, 1);
+	for (depth = 0; depth < MAX_LVL && running; depth += 5) {
+		player->depth = (depth == 0) ? 1 : depth;
 
 		/* Do many iterations of each level */
-		for (iter = 0; iter < tries; iter++)
-		     stats_collect_level();
+		for (iter = 0; iter < tries; iter++) {
+			if (check_break(true, 0)) {
+				running = false;
+				break;
+			}
+			stats_collect_level();
+		}
 
 		/* Print the output to the file */
-		print_stats(depth);
+		if (running) {
+			print_stats(player->depth);
+		}
 
 		/* Show the level to check on status */
 		do_cmd_redraw();
 	}
+
+	(void)check_break(true, 2);
 }
 
 /**
@@ -1519,9 +1543,12 @@ static void diving_stats(void)
 static void clearing_stats(void)
 {
 	int depth;
+	bool running;
 
 	/* Do many iterations of the game */
-	for (iter = 0; iter < tries; iter++) {
+	event_signal(EVENT_MESSAGE_FLUSH);
+	running = !check_break(true, 1);
+	for (iter = 0; iter < tries && running; iter++) {
 		/* Move all artifacts to uncreated */
 		uncreate_all_artifacts();
 
@@ -1530,20 +1557,28 @@ static void clearing_stats(void)
 
 		/* Do game iterations */
 		for (depth = 1 ; depth < MAX_LVL; depth++) {
-			/* Debug 
-			msg_format("Attempting level %d",depth); */
+			if (check_break(true, 0)) {
+				running = false;
+				break;
+			}
 
 			/* Move player to that depth */
 			player->depth = depth;
 
 			/* Get stats */
 			stats_collect_level();
-
-			/* Debug
-			msg_format("Finished level %d,depth"); */
 		}
 
-		msg("Iteration %d complete",iter);
+		if (running) {
+			if (iter == 0) {
+				(void)check_break(true, 2);
+			}
+			msg("Iteration %d complete", iter);
+		}
+	}
+
+	if (!running && iter == 0) {
+		(void)check_break(true, 2);
 	}
 
 	/* Print to file */
@@ -1582,12 +1617,22 @@ void stats_collect(int nsim, int simtype)
 {
 	bool auto_flag;
 	char buf[1024];
+	int i;
 
 	/* Make sure the inputs are good! */
 	if (nsim < 1 || simtype < 1 || simtype > 2) return;
 
 	tries = nsim;
 	addval = 1.0 / tries;
+
+	/* Remember which slay is slay evil. */
+	slay_evil_ind = -1;
+	for (i = 1; i < z_info->slay_max; ++i) {
+		if (slays[i].name && slays[i].race_flag == RF_EVIL) {
+			slay_evil_ind = i;
+			break;
+		}
+	}
 
 	/* Are we in diving or clearing mode */
 	if (simtype == 1) {
@@ -1764,6 +1809,7 @@ void pit_stats(int nsim, int pittype, int depth_min, int depth_max)
 	char path[1024];
 	ang_file *pitfile;
 	int depth, p;
+	bool running;
 
 	/* Initialize hist */
 	hist = mem_alloc(z_info->pit_max * sizeof(*hist));
@@ -1829,7 +1875,9 @@ void pit_stats(int nsim, int pittype, int depth_min, int depth_max)
 		pitfile = NULL;
 	}
 
-	for (depth = depth_min; depth <= depth_max; ++depth) {
+	event_signal(EVENT_MESSAGE_FLUSH);
+	running = !check_break(true, 1);
+	for (depth = depth_min; depth <= depth_max && running; ++depth) {
 		int j;
 
 		for (p = 0; p < z_info->pit_max; ++p) {
@@ -1841,6 +1889,10 @@ void pit_stats(int nsim, int pittype, int depth_min, int depth_max)
 			int pit_idx = 0;
 			int pit_dist = 999;
 
+			if (check_break(true, 0)) {
+				running = false;
+				break;
+			}
 			for (i = 0; i < z_info->pit_max; i++) {
 				int offset, dist;
 				const struct pit_profile *pit = &pit_info[i];
@@ -1861,7 +1913,7 @@ void pit_stats(int nsim, int pittype, int depth_min, int depth_max)
 			hist[pit_idx]++;
 		}
 
-		if (pitfile) {
+		if (pitfile && running) {
 			(void)file_putf(pitfile, "%d", depth);
 			for (p = 0; p < z_info->pit_max; ++p) {
 				const struct pit_profile *pit = &pit_info[p];
@@ -1874,13 +1926,14 @@ void pit_stats(int nsim, int pittype, int depth_min, int depth_max)
 			(void)file_putf(pitfile, "\n");
 		}
 
-		if (sum_hist) {
+		if (sum_hist && running) {
 			for (p = 0; p < z_info->pit_max; ++p) {
 				sum_hist[p] += hist[p];
 			}
 		}
 	}
 
+	(void)check_break(true, 2);
 	for (p = 0; p < z_info->pit_max; ++p) {
 		const struct pit_profile *pit = &pit_info[p];
 
@@ -2864,6 +2917,7 @@ void disconnect_stats(int nsim, bool stop_on_disconnect)
 	ang_file *disfile;
 	struct cgen_stats gs;
 	ang_file *gstfile;
+	bool running;
 
 	path_build(path, sizeof(path), ANGBAND_DIR_USER, "disconnect.html");
 	disfile = file_open(path, MODE_WRITE, FTYPE_TEXT);
@@ -2881,7 +2935,9 @@ void disconnect_stats(int nsim, bool stop_on_disconnect)
 	 */
 	initialize_generation_stats(&gs);
 
-	for (i = 1; i <= nsim; i++) {
+	event_signal(EVENT_MESSAGE_FLUSH);
+	running = !check_break(true, 1);
+	for (i = 1; i <= nsim && running; i++) {
 		/* Assume no disconnected areas */
 		bool has_dsc = false;
 		/* Assume you can't get to the staircase */
@@ -3105,15 +3161,20 @@ void disconnect_stats(int nsim, bool stop_on_disconnect)
 				dump_level_body(disfile, label, cave,
 					cave_dist);
 			}
-			if (stop_on_disconnect) i = nsim;
+			if (stop_on_disconnect) running = false;
 		}
 
 		/* Free arrays */
 		for (y = 0; y < cave->height; y++)
 			mem_free(cave_dist[y]);
 		mem_free(cave_dist);
+
+		if (check_break(true, 0)) {
+			running = false;
+		}
 	}
 
+	(void)check_break(true, 2);
 	msg("Total levels with bad starts: %ld", bad_starts);
 	msg("Total levels with disconnected areas: %ld",dsc_area);
 	msg("Total levels isolated from stairs: %ld",dsc_from_stairs);
